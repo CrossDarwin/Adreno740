@@ -71,6 +71,30 @@ extern "C" volatile uint32_t native_adreno_maint_scoped;
  * impw entries with matching cpu_tag and covered page range; 2: also skip WRITE WorkSubmit clean; 0: off).
  * WorkComplete acquireImportedScoped (dc civac) is never skipped in any mode. */
 extern "C" volatile uint32_t native_adreno_impw_seed_skip;
+/* N3-import: gpu-import-coherent-exp=0/1/2/3 (~0 until first use; default 0 = off):
+ *   0 = off (current behaviour)
+ *   1 = shadow-audit only (no mapping change, no skipped cleans; counts eligible single-owner non-scanout rw imports)
+ *   2 = guarded submit-clean skip (non-coherent PTEs preserved; skips redundant WorkSubmit clean on verified
+ *       single-owner non-scanout rw imports with unchanged cpu_tag & suspend_epoch; WorkComplete & [walk] intact)
+ *   3 = guarded WB-IS PTE experiment for dedicated non-scanout single-owner rw imports (hard-fail-safe on
+ *       hang/recovery, SMMU fault, preempt dead, dirty audit, cross-VM alias, or scanout collision). */
+extern "C" volatile uint32_t native_adreno_import_coherent_exp;
+/* Sticky hard-fail-safe trip bitmask (0 = healthy; bit0=hang/recover, bit1=smmu_fault, bit2=preempt_dead,
+ * bit3=dirty_audit, bit4=alias_shared, bit5=scanout_conflict). */
+extern "C" volatile uint32_t native_adreno_import_coherent_exp_tripped;
+/* Shadow-audit & experiment telemetry:
+ *   [0] mode, [1] tripped_mask, [2] shadow_candidates, [3] shadow_candidate_kib,
+ *   [4] rejected_scanout, [5] rejected_aliased_or_shared, [6] rejected_cpu_dirty_or_untagged,
+ *   [7] rejected_incomplete_manifest, [8] exp_submit_skips, [9] exp_submit_skip_kib,
+ *   [10] exp_wb_maps, [11] exp_wb_map_refused, [12] exp_fallback_cleans,
+ *   [13] audit_line_checks, [14] audit_dirty_found, [15] suspend_invalidations. */
+extern "C" volatile uint64_t native_adreno_impw_coh_audit[16];
+struct NativeAdrenoImportCoherentContext {
+    bool (*is_scanout)(void *cookie,const NativeAdrenoMemory *memory)=nullptr;
+    bool (*is_sole_owner)(void *cookie,const NativeAdrenoMemory *memory)=nullptr;
+    void *cookie=nullptr;
+    uint32_t suspend_epoch=0;
+};
 /* OBS-3 submit manifest stats & OPT-A1 / P0-B1 scoped maintenance skip counters.
  * [0] = all processes, [1] = render server (WindowServer, stats_slot_ == 0).
  * Slots: 0 total, 1 with_manifest, 2 complete, 3 no_man, 4 unbound, 5 dgc, 6 heap,
@@ -119,7 +143,9 @@ class NativeAdrenoVm final {
         uint64_t phys_min=0,phys_max=0; /* [min physical, max physical+bytes) of mapped spans */
         uint64_t last_cleaned_cpu_tag=0; /* M4.8 P0-B1: last cpu_tag cleaned by publishForDevice */
         uint32_t cleaned_lo_page=0,cleaned_hi_page=0; /* half-open 4 KiB page range [lo, hi) cleaned for tag */
+        uint32_t cleaned_suspend_epoch=0; /* N3-import: suspend epoch at last clean (sleep/wake safety) */
         uint32_t gpu_write_jobs=0; /* M4.8 R1-2: submitted GPU-write jobs not yet retired via acquireImported* */
+        bool exp_coherent=false;   /* N3-import: mapped WB-IS via gpu-import-coherent-exp=3 (re-enlisted if tripped) */
     };
     /* What the passes owe a mapping in the current mode: cleaning before a submission, invalidating after a completion, a look at
      * its pages' write-combined attribute; and how the counters took it (coherent at a submission, and at a completion). */
@@ -135,6 +161,7 @@ class NativeAdrenoVm final {
     size_t submit_skips_=0,complete_skips_=0;   /* the mappings a submission and a completion leave alone as coherent */
     size_t reassert_count_=0;   /* M4.8 R1-3: live mappings with WorkReassert in care_ */
     uint32_t mode_=UINT32_MAX;
+    uint32_t last_suspend_epoch_=0;
     uint32_t mode() const;
     void sync();
     void enlist(Mapping *);
@@ -215,7 +242,12 @@ public:
     IOReturn detach();
     IOReturn findAddress(unsigned upper,size_t bytes,uint64_t alignment,uint64_t *iova) const;
     IOReturn map(NativeAdrenoMemory *,unsigned upper,uint64_t iova,
-        unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle);
+        unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle,
+        bool exp_coherent=false);
+    /* N3-import: check whether an imported BO has no conflicting alias class in this VM. */
+    bool isExclusiveImport(const NativeAdrenoMemory *memory,unsigned permissions,unsigned writeback,unsigned shareability) const;
+    static uint32_t importCoherentExpMode();
+    static void tripImportCoherentExp(uint32_t reason_bit);
     IOReturn unmap(uint64_t handle);
     IOReturn holdJob(uint64_t handle);
     /* TLBIALL for the context bank plus TLBSYNC: drops every cached translation of the bank whatever its ASID. Unmap already
@@ -238,7 +270,8 @@ public:
     IOReturn acquireImported();
     /* OPT-A1: manifest-scoped cache maintenance (falls back to full publishMapped/acquireImported
      * whenever !complete, gpu-maint-scoped=0, or gpu-maint-all=1; owned BOs are never skipped). */
-    IOReturn publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws);
+    IOReturn publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws,
+                                 const NativeAdrenoImportCoherentContext *coh_ctx=nullptr);
     IOReturn acquireImportedScoped(const NativeAdrenoSubmitManifest &manifest,bool is_ws);
     /* OBS-3 manifest resolution, same-VM physical-page alias closure, and audit counters. */
     void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,

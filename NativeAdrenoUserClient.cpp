@@ -337,11 +337,28 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
      * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
      * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
-    /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
-     * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */
-    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
+    /* Only memory the GPU never writes is mapped coherent by default: sysmem passes written through write-back inner-shareable mappings
+     * stopped the GPU inside its end-of-pass cache clean, while non-coherent mappings never did.
+     * N3-import: gpu-import-coherent-exp=3 opt-in guarded experiment maps dedicated, non-scanout, single-owner rw imports coherent,
+     * with hard-fail-safe fallback on any hang/recovery, SMMU fault, scanout collision, or cross-VM aliasing. */
+    bool exp_coherent=false;
+    bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
+    if(entry->memory.imported() && (permissions&2u) && NativeAdrenoVm::importCoherentExpMode()==3u) {
+        const bool eligible=!native_adreno_import_coherent_exp_tripped && native_adreno_io_coherent && ownedCoherent() &&
+                            !entry->memory.ownerUncached() &&
+                            !submit_->isScanoutSurface(&entry->memory) &&
+                            submit_->wouldBeSingleOwnerImport(&entry->memory) &&
+                            vm_->isExclusiveImport(&entry->memory,permissions,1u,3u);
+        if(eligible) {
+            coherent=true;
+            exp_coherent=true;
+            native_adreno_impw_coh_audit[10]=native_adreno_impw_coh_audit[10]+1;
+        } else {
+            native_adreno_impw_coh_audit[11]=native_adreno_impw_coh_audit[11]+1;
+        }
+    }
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
-        coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
+        coherent?1u:request->writeback,coherent?3u:request->shareability,&handle,exp_coherent);
     if(status)return status;
     if(entry->memory.imported())submit_->trackImportedSurfaceMap(&entry->memory);
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;

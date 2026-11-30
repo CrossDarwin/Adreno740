@@ -88,7 +88,7 @@ class NativeAdrenoGlobalImportIndex final {
         if (!cells_ || want > size_) return growTo(want);
         return true;
     }
-    bool addPage(uint64_t pfn4, uint64_t sig) {
+    bool addPage(uint64_t pfn4, uint64_t sig, bool *shared_out) {
         if (!cells_ || !pfn4 || pfn4 > kPfnMask) return false;
         const size_t mask = size_ - 1;
         for (size_t i = home(pfn4), n = 0; n < size_; i = (i + 1) & mask, ++n) {
@@ -101,6 +101,7 @@ class NativeAdrenoGlobalImportIndex final {
             }
             if (pfnOf(v) != pfn4) continue;
             const uint32_t cnt = countOf(v);
+            if (shared_out) *shared_out = true;
             if (cnt >= 254u) {
                 cells_[i].pfn_and_count = pack(pfn4, 255u);
                 return false;
@@ -113,6 +114,20 @@ class NativeAdrenoGlobalImportIndex final {
             return true;
         }
         return false;
+    }
+    uint32_t lookupPageCount(uint64_t pfn4, bool *mixed_out) const {
+        if (mixed_out) *mixed_out = false;
+        if (!cells_ || !size_ || !pfn4 || pfn4 > kPfnMask) return 0;
+        const size_t mask = size_ - 1;
+        for (size_t i = home(pfn4), n = 0; n < size_; i = (i + 1) & mask, ++n) {
+            const uint64_t v = cells_[i].pfn_and_count;
+            if (!v) return 0;
+            if (pfnOf(v) == pfn4) {
+                if (mixed_out) *mixed_out = (cells_[i].sig_hash == 0);
+                return countOf(v);
+            }
+        }
+        return 0;
     }
     void removePage(uint64_t pfn4) {
         if (!cells_ || !pfn4 || pfn4 > kPfnMask) return;
@@ -158,7 +173,49 @@ public:
     bool degraded() const { return degraded_; }
     size_t liveImports() const { return live_imports_; }
 
-    void trackMap(const NativeAdrenoMemory *memory) {
+    /* True iff every 4 KiB page of this already-mapped imported BO is mapped exactly once globally
+     * across all client VMs, with no partial alias and no index degradation. */
+    bool isSoleOwner(const NativeAdrenoMemory *memory) const {
+        if (degraded_ || partial_alias_pages_ > 0 || !cells_ || !size_) return false;
+        if (!memory || !memory->imported()) return false;
+        const NativeAdrenoPhysicalSpan *spans = memory->spans();
+        const size_t sc = memory->spanCount();
+        if (!spans || !sc) return false;
+        for (size_t si = 0; si < sc; ++si) {
+            const uint64_t base = spans[si].physical;
+            const uint64_t bytes = spans[si].bytes;
+            if (!base || (base & 4095) || !bytes || (bytes & 4095)) return false;
+            const uint64_t end = base + bytes;
+            for (uint64_t pa = base; pa < end; pa += 4096) {
+                bool mixed = false;
+                if (lookupPageCount(pa >> 12, &mixed) != 1u || mixed) return false;
+            }
+        }
+        return true;
+    }
+
+    /* True iff no live mapping in any client VM currently maps any 4 KiB page of this not-yet-mapped import. */
+    bool wouldBeSoleOwner(const NativeAdrenoMemory *memory) const {
+        if (degraded_ || partial_alias_pages_ > 0) return false;
+        if (!memory || !memory->imported()) return false;
+        const NativeAdrenoPhysicalSpan *spans = memory->spans();
+        const size_t sc = memory->spanCount();
+        if (!spans || !sc) return false;
+        if (!cells_ || !count_) return true;
+        for (size_t si = 0; si < sc; ++si) {
+            const uint64_t base = spans[si].physical;
+            const uint64_t bytes = spans[si].bytes;
+            if (!base || (base & 4095) || !bytes || (bytes & 4095)) return false;
+            const uint64_t end = base + bytes;
+            for (uint64_t pa = base; pa < end; pa += 4096) {
+                if (lookupPageCount(pa >> 12, nullptr) != 0u) return false;
+            }
+        }
+        return true;
+    }
+
+    void trackMap(const NativeAdrenoMemory *memory, bool *shared_out = nullptr) {
+        if (shared_out) *shared_out = false;
         if (!memory || !memory->imported()) return;
         ++live_imports_;
         if (degraded_) return;
@@ -188,7 +245,7 @@ public:
             const uint64_t base = spans[si].physical;
             const uint64_t end = base + spans[si].bytes;
             for (uint64_t pa = base; pa < end; pa += 4096) {
-                if (!addPage(pa >> 12, sig)) {
+                if (!addPage(pa >> 12, sig, shared_out)) {
                     degraded_ = true;
                     break;
                 }

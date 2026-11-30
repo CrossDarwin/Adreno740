@@ -185,6 +185,21 @@ private:
     uint32_t surface_gen_overflow_=1;
     uint32_t surface_gen_lru_=0;
     NativeAdrenoGlobalImportIndex global_imports_{};
+    /* N3-import: physical-page registry of DPU/scanout surfaces observed via surfaceFenceProgress(),
+     * plus sleep/wake suspend_epoch_ for gpu-import-coherent-exp safety. */
+    enum : uint32_t { ScanoutSurfaceSlots = 16 };
+    struct ScanoutSurfaceEntry {
+        uint64_t first_pa=0;
+        uint64_t mid_pa=0;
+        uint64_t last_pa=0;
+        uint32_t lru=0;
+    };
+    ScanoutSurfaceEntry scanout_surfaces_[ScanoutSurfaceSlots]{};
+    uint32_t scanout_surface_lru_=0;
+    uint32_t suspend_epoch_=0;
+    void recordScanoutSurface(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa);
+    static bool isScanoutSurfaceCb(void *cookie,const NativeAdrenoMemory *memory);
+    static bool isSoleOwnerImportCb(void *cookie,const NativeAdrenoMemory *memory);
     void resetSurfaceGenTable();
     void bumpSurfaceGenOverflow();
     void recordSurfaceWrites(const NativeAdrenoWriteTarget *writes,uint8_t count,bool complete);
@@ -326,10 +341,16 @@ public:
     /* M4.8/M4.9 3D-4: query monotonic GPU write generation ((overflow_gen << 32) | entry_gen); 0 if invalid. */
     uint64_t querySurfaceGen(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,uint64_t byte_len=0) const;
     /* M4.9 #767 Fix #4: device-global partial imported alias tracking across all client VMs. */
-    void trackImportedSurfaceMap(const NativeAdrenoMemory *memory) {global_imports_.trackMap(memory);}
+    void trackImportedSurfaceMap(const NativeAdrenoMemory *memory);
     void trackImportedSurfaceUnmap(const NativeAdrenoMemory *memory) {global_imports_.trackUnmap(memory);}
     bool hasPartialImportedAlias() const {return global_imports_.hasPartialAlias();}
     size_t partialImportedAliasPages() const {return global_imports_.partialAliasPages();}
+    /* N3-import: single-owner, scanout, and sleep/wake guards for gpu-import-coherent-exp. */
+    bool isScanoutSurface(const NativeAdrenoMemory *memory) const;
+    bool isSingleOwnerImport(const NativeAdrenoMemory *memory) const {return global_imports_.isSoleOwner(memory);}
+    bool wouldBeSingleOwnerImport(const NativeAdrenoMemory *memory) const {return global_imports_.wouldBeSoleOwner(memory);}
+    void noteSuspend() {++suspend_epoch_;}
+    uint32_t suspendEpoch() const {return suspend_epoch_;}
     /* M4.9 R2-1: software-retired fence status clamping strictly against ALL job.active entries
      * (NEVER advances past an active job before release(*job) + acquireImportedScoped() finished). */
     bool softwareFenceStatus(uint32_t *submitted,uint32_t *global_retired,uint32_t ring_retired[2]) const;

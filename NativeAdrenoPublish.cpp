@@ -412,8 +412,9 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                         row[8],row[11],uint32_t(status?status:result.status),result.fault_status,
                         uint64_t(fault[2])<<32|fault[1],fault[3],fault_table);
                 }
+                if(fault[0])NativeAdrenoVm::tripImportCoherentExp(1u<<1);
                 if(status)g.status.noteFault();
-                if(!status)g.status.noteSuspend();
+                if(!status) {g.status.noteSuspend();if(g.submit)g.submit->noteSuspend();}
                 if(status || result.guilty)++g.fault_epoch;
                 publishSharedStatus();
             }

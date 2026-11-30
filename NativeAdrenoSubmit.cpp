@@ -644,6 +644,7 @@ bool NativeAdrenoSubmit::surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,
 {
     if(!info)return false;
     *info={};
+    if(first_pa || mid_pa || last_pa)recordScanoutSurface(first_pa,mid_pa,last_pa);
     if(!fenceProgress(&info->global_submitted,&info->global_retired,info->ring_done))return false;
     publishDisplayProgress(info->ring_done,info->global_retired);
     info->recovery_epoch=recovery_epoch_;
@@ -758,6 +759,8 @@ IOReturn NativeAdrenoSubmit::detach()
     if(!attached_)return kIOReturnNotReady;
     resetDisplayProgress();
     resetSurfaceGenTable();
+    memset(scanout_surfaces_,0,sizeof(scanout_surfaces_));
+    scanout_surface_lru_=0;
     global_imports_.release();
     attached_=false;vm_=nullptr;ring_=nullptr;return kIOReturnSuccess;
 }
@@ -909,7 +912,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     const bool sample=auditsWanted() && !(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
     vm_->obs3AuditSubmit(manifest,&pending_manifest_,next_owner_,is_ws);
-    IOReturn status=vm_->publishMappedScoped(&pending_manifest_,is_ws);
+    NativeAdrenoImportCoherentContext coh_ctx={isScanoutSurfaceCb,isSoleOwnerImportCb,this,suspend_epoch_};
+    IOReturn status=vm_->publishMappedScoped(&pending_manifest_,is_ws,&coh_ctx);
     if(!status && sample) {
         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
         native_adreno_coherence[0]=native_adreno_coherence[0]+1;
@@ -1470,13 +1474,78 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     }
     ++stats_.restarts;
     ++recovery_epoch_;
+    NativeAdrenoVm::tripImportCoherentExp(1u<<0);
     bumpSurfaceGenOverflow();
     checkDisplayWatch(true);
     return kIOReturnSuccess;
 }
 
 void NativeAdrenoSubmit::markPreemptDead(uint32_t reason) {
-    if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;++recovery_epoch_;bumpSurfaceGenOverflow();checkDisplayWatch(true);}
+    if(!preempt_dead_) {
+        preempt_dead_=true;dead_reason_=reason;++recovery_epoch_;
+        NativeAdrenoVm::tripImportCoherentExp(1u<<2);
+        bumpSurfaceGenOverflow();checkDisplayWatch(true);
+    }
+}
+
+void NativeAdrenoSubmit::recordScanoutSurface(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa)
+{
+    if(!first_pa && !mid_pa && !last_pa)return;
+    /* If mode-3 experimental WB-IS mappings exist and DPU presents a surface, conservatively trip
+     * scanout-conflict fail-safe so no experimental WB-IS mapping can ever back a DPU scanout buffer. */
+    if(native_adreno_impw_coh_audit[10]>0)NativeAdrenoVm::tripImportCoherentExp(1u<<5);
+    uint32_t free_idx=ScanoutSurfaceSlots,oldest_idx=0,oldest_lru=UINT32_MAX;
+    for(uint32_t i=0;i<ScanoutSurfaceSlots;++i) {
+        ScanoutSurfaceEntry &e=scanout_surfaces_[i];
+        if(e.lru!=0 && e.first_pa==first_pa && e.mid_pa==mid_pa && e.last_pa==last_pa) {
+            e.lru=++scanout_surface_lru_;
+            return;
+        }
+        if(e.lru==0) {
+            if(free_idx==ScanoutSurfaceSlots)free_idx=i;
+        } else if(e.lru<oldest_lru) {
+            oldest_lru=e.lru;oldest_idx=i;
+        }
+    }
+    const uint32_t slot=free_idx<ScanoutSurfaceSlots?free_idx:oldest_idx;
+    scanout_surfaces_[slot]={first_pa,mid_pa,last_pa,++scanout_surface_lru_};
+}
+
+bool NativeAdrenoSubmit::isScanoutSurface(const NativeAdrenoMemory *memory) const
+{
+    if(!memory || !memory->imported())return true;
+    if(memory->bytes()<(size_t)4096 || memory->bytes()>=(size_t)(16u<<20))return true;
+    NativeAdrenoWriteTarget t{};
+    if(!NativeAdrenoVm::extractSurfaceTarget(memory,&t))return true;
+    for(uint32_t i=0;i<ScanoutSurfaceSlots;++i) {
+        const ScanoutSurfaceEntry &e=scanout_surfaces_[i];
+        if(!e.lru)continue;
+        if((e.first_pa && (e.first_pa==t.first_pa || e.first_pa==t.mid_pa || e.first_pa==t.last_pa)) ||
+           (e.mid_pa && (e.mid_pa==t.first_pa || e.mid_pa==t.mid_pa || e.mid_pa==t.last_pa)) ||
+           (e.last_pa && (e.last_pa==t.first_pa || e.last_pa==t.mid_pa || e.last_pa==t.last_pa)))
+            return true;
+    }
+    return false;
+}
+
+bool NativeAdrenoSubmit::isScanoutSurfaceCb(void *cookie,const NativeAdrenoMemory *memory)
+{
+    const auto *self=static_cast<const NativeAdrenoSubmit *>(cookie);
+    return !self || self->isScanoutSurface(memory);
+}
+
+bool NativeAdrenoSubmit::isSoleOwnerImportCb(void *cookie,const NativeAdrenoMemory *memory)
+{
+    const auto *self=static_cast<const NativeAdrenoSubmit *>(cookie);
+    return self && self->isSingleOwnerImport(memory);
+}
+
+void NativeAdrenoSubmit::trackImportedSurfaceMap(const NativeAdrenoMemory *memory)
+{
+    bool shared=false;
+    global_imports_.trackMap(memory,&shared);
+    if((shared || global_imports_.hasPartialAlias()) && native_adreno_impw_coh_audit[10]>0)
+        NativeAdrenoVm::tripImportCoherentExp(1u<<4);
 }
 
 void NativeAdrenoSubmit::resetSurfaceGenTable()

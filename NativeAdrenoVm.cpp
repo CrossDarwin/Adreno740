@@ -13,7 +13,7 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
 extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];}
 static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
 extern "C" {volatile uint64_t native_adreno_maint_kind[8][3];volatile uint64_t native_adreno_maint_walk[8];
-    volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint32_t native_adreno_impw_seed_skip=~0u;volatile uint64_t native_adreno_obs3_stats[2][26]{};}
+    volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint32_t native_adreno_impw_seed_skip=~0u;volatile uint32_t native_adreno_import_coherent_exp=~0u;volatile uint32_t native_adreno_import_coherent_exp_tripped=0;volatile uint64_t native_adreno_impw_coh_audit[16]{};volatile uint64_t native_adreno_obs3_stats[2][26]{};}
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
 /* Whether the kernel's cacheable physical aperture covers a page. It does not for memory outside the kernel's DRAM (pool BOs, the
  * firmware framebuffer): no CPU cache line of such a page is the kernel's to compare or maintain, and only the board's uncached
@@ -46,6 +46,27 @@ static uint32_t impwSeedSkipMode()
         native_adreno_impw_seed_skip=mode<=2?mode:1;
     }
     return maintainAll()?0u:native_adreno_impw_seed_skip;
+}
+uint32_t NativeAdrenoVm::importCoherentExpMode()
+{
+    if(native_adreno_import_coherent_exp==~0u) {
+        static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="gpu-import-coherent-exp";
+        uint32_t mode=0;PE_parse_boot_argn(kArg,&mode,sizeof mode);
+        native_adreno_import_coherent_exp=mode<=3?mode:0;
+    }
+    const uint32_t m=(maintainAll() || !native_adreno_io_coherent)?0u:native_adreno_import_coherent_exp;
+    native_adreno_impw_coh_audit[0]=m;
+    return m;
+}
+void NativeAdrenoVm::tripImportCoherentExp(uint32_t reason_bit)
+{
+    if(!reason_bit)return;
+    native_adreno_import_coherent_exp_tripped=native_adreno_import_coherent_exp_tripped|reason_bit;
+    native_adreno_impw_coh_audit[1]=native_adreno_import_coherent_exp_tripped;
+}
+static bool mappingIsCoherent(unsigned writeback,bool exp_coherent)
+{
+    return coherentMapping(writeback) && !(exp_coherent && native_adreno_import_coherent_exp_tripped);
 }
 /* A synchronized driver buffer is left out of the passes while nothing says otherwise: its writers cleaned what they stored
  * (NativeAdrenoMemory::declareSynchronized), so no CPU cache holds a line the GPU has not seen. The audit of the first submissions
@@ -155,6 +176,7 @@ IOReturn NativeAdrenoVm::failAt(ArmSmmu4KStatus status,unsigned line)
         ArmSmmu4KStreamResult routes;
         result_.quarantine=ArmSmmu4KFaultStreams(&io_,streams_,&routes);
     }
+    tripImportCoherentExp(1u<<1);
     return kIOReturnIOError;
 }
 #define fail(status) failAt((status),__LINE__)
@@ -417,8 +439,13 @@ bool NativeAdrenoVm::erase(Mapping *record)
     if(record->upper)upper_count_-=record->spans;else lower_count_-=record->spans;
     return true;
 }
+bool NativeAdrenoVm::isExclusiveImport(const NativeAdrenoMemory *memory,unsigned permissions,
+    unsigned writeback,unsigned shareability) const
+{
+    return exclusivePages(memory,aliasClass(permissions,writeback,shareability)&15);
+}
 IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
-    unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle)
+    unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle,bool exp_coherent)
 {
     if(!handle)return kIOReturnBadArgument;*handle=0;result_={};
     if(!attached_ || poisoned_)return kIOReturnNotReady;
@@ -443,8 +470,10 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
         if(record || !growMappings())break;
     }
     if(!record) {memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
-    *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0,upper};++objects_;
-    if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
+    *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0,upper};
+    record->exp_coherent=exp_coherent;
+    ++objects_;
+    if(mappingIsCoherent(writeback,exp_coherent))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
     /* A synchronized buffer was cleaned by whoever stored into it: one more table that maps it finds no line to write back. */
     else if(memory->synchronized() && synchronizedTrusted())native_adreno_sync_skips[0]=native_adreno_sync_skips[0]+1;
     else {
@@ -510,7 +539,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     if(status)return fail(status);
     clock.lap(1,1);
     const unsigned upper=record->upper;
-    if(coherentMapping(record->writeback))native_adreno_coherent_skips[1]=native_adreno_coherent_skips[1]+1;
+    if(mappingIsCoherent(record->writeback,record->exp_coherent))native_adreno_coherent_skips[1]=native_adreno_coherent_skips[1]+1;
     /* Whoever reads what the GPU wrote into a synchronized buffer invalidates first, or reads through a non-cacheable view. */
     else if(record->memory->synchronized() && synchronizedTrusted()) {
         if(record->permissions&ArmSmmu4KWrite)native_adreno_sync_skips[1]=native_adreno_sync_skips[1]+1;
@@ -585,15 +614,16 @@ IOReturn NativeAdrenoVm::invalidateTlb()
         ArmSmmu4KInvalidateAllOwnedContext(&io_,streams_->bank,context_,budget_,&r);
     return status?fail(status):kIOReturnSuccess;
 }
-/* The mode the mappings were classified in: IO coherence, the two trusts and gpu-maint-all decide which mappings a pass has work for. */
+/* The mode the mappings were classified in: IO coherence, the two trusts, gpu-maint-all and experimental fail-safe trip decide which mappings a pass has work for. */
 uint32_t NativeAdrenoVm::mode() const
 {
-    return (native_adreno_io_coherent?1u:0u)|(distrust_write_combined_?2u:0u)|(native_adreno_sync_audit[4]?4u:0u)|(maintainAll()?8u:0u);
+    return (native_adreno_io_coherent?1u:0u)|(distrust_write_combined_?2u:0u)|(native_adreno_sync_audit[4]?4u:0u)|
+           (maintainAll()?8u:0u)|(native_adreno_import_coherent_exp_tripped?16u:0u);
 }
 void NativeAdrenoVm::enlist(Mapping *m)
 {
     const NativeAdrenoMemory *memory=m->memory;
-    const bool coherent=coherentMapping(m->writeback);
+    const bool coherent=mappingIsCoherent(m->writeback,m->exp_coherent);
     const bool written=memory->imported() && (m->permissions&ArmSmmu4KWrite);
     unsigned work=0;
     /* As publishMapped, acquireImported and reassertWriteCombined decide for one mapping. */
@@ -646,7 +676,7 @@ IOReturn NativeAdrenoVm::publishMapped()
             Mapping &m=mappings_[i];
             if(!m.memory)continue;
             m.last_cleaned_cpu_tag=0;m.cleaned_lo_page=0;m.cleaned_hi_page=0;
-            if(coherentMapping(m.writeback)) {
+            if(mappingIsCoherent(m.writeback,m.exp_coherent)) {
                 native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;
                 native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;continue;
             }
@@ -682,7 +712,7 @@ IOReturn NativeAdrenoVm::acquireImported()
         for(size_t i=0;i<high_;++i) {
             Mapping &m=mappings_[i];
             if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
-            if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
+            if(mappingIsCoherent(m.writeback,m.exp_coherent)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
             if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError);
             if(m.gpu_write_jobs)--m.gpu_write_jobs;
         }
@@ -698,15 +728,46 @@ IOReturn NativeAdrenoVm::acquireImported()
     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws)
+static bool firstPhysicalPageAtOffset(const NativeAdrenoMemory *memory,uint64_t offset,uint64_t *out_pa)
 {
-    if(!resolved || !resolved->complete || !maintainScoped())return publishMapped();
+    if(!memory || !out_pa)return false;
+    const NativeAdrenoPhysicalSpan *sp=memory->spans();
+    const size_t sc=memory->spanCount();
+    uint64_t cur=0;
+    for(size_t i=0;i<sc;++i) {
+        if(offset>=cur && offset<cur+sp[i].bytes) {
+            *out_pa=sp[i].physical+(offset-cur);
+            return true;
+        }
+        cur+=sp[i].bytes;
+    }
+    return false;
+}
+IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws,
+    const NativeAdrenoImportCoherentContext *coh_ctx)
+{
+    const uint32_t exp_mode=importCoherentExpMode();
+    if(coh_ctx && coh_ctx->suspend_epoch!=last_suspend_epoch_) {
+        last_suspend_epoch_=coh_ctx->suspend_epoch;
+        for(size_t i=0;mappings_ && i<high_;++i) {
+            if(!mappings_[i].memory)continue;
+            mappings_[i].last_cleaned_cpu_tag=0;
+            mappings_[i].cleaned_lo_page=0;
+            mappings_[i].cleaned_hi_page=0;
+        }
+        native_adreno_impw_coh_audit[15]=native_adreno_impw_coh_audit[15]+1;
+    }
+    if(!resolved || !resolved->complete || !maintainScoped()) {
+        if(exp_mode>=1u)native_adreno_impw_coh_audit[7]=native_adreno_impw_coh_audit[7]+1;
+        return publishMapped();
+    }
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     sync();
     native_adreno_maint_walk[0]=native_adreno_maint_walk[0]+1;
     native_adreno_maint_walk[2]=native_adreno_maint_walk[2]+objects_;
     native_adreno_maint_walk[1]=native_adreno_maint_walk[1]+care_count_;
     const uint32_t seed_mode=impwSeedSkipMode();
+    const uint32_t cur_suspend_epoch=coh_ctx?coh_ctx->suspend_epoch:last_suspend_epoch_;
     uint64_t skipped=0,seed_skip_calls=0,seed_skip_bytes=0;
     for(size_t i=0;i<care_count_;++i) {
         Mapping &m=mappings_[care_[i]];
@@ -754,7 +815,8 @@ IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *r
         const uint32_t hi_p=(uint32_t)((max_hi+4095)>>12);
         const bool seed_eligible=(seed_mode>=2u) || (seed_mode==1u && !gpu_writes);
         const bool range_covered=(cpu_tag!=0 && cpu_tag==m.last_cleaned_cpu_tag &&
-                                  lo_p>=m.cleaned_lo_page && hi_p<=m.cleaned_hi_page);
+                                  lo_p>=m.cleaned_lo_page && hi_p<=m.cleaned_hi_page &&
+                                  m.cleaned_suspend_epoch==cur_suspend_epoch);
         if(gpu_writes && (m.work&WorkComplete))++m.gpu_write_jobs;
         if(seed_eligible && range_covered) {
             ++seed_skip_calls;
@@ -762,13 +824,60 @@ IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *r
             native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
             continue;
         }
+        /* N3-import: audit-first writable-import coherence experiment (gpu-import-coherent-exp=1..3; default 0).
+         * Mode 1: shadow-audit only (never skips cleans, never changes mappings).
+         * Mode 2/3: skips redundant submit-time clean only for verified single-owner non-scanout intermediates
+         * when no CPU write or sleep/wake occurred since last clean; WorkComplete & [walk] stay intact. */
+        if(exp_mode>=1u && gpu_writes && m.kind==NativeAdrenoKindImportWritten) {
+            const bool healthy=!native_adreno_import_coherent_exp_tripped && native_adreno_io_coherent && !maintainAll();
+            const bool is_scanout=(bo_bytes<4096 || bo_bytes>=(16u<<20)) ||
+                                  (coh_ctx && coh_ctx->is_scanout && coh_ctx->is_scanout(coh_ctx->cookie,m.memory));
+            const bool single_owner=(m.alias_flags==0 && m.alias_peers==0 && !alias_degraded_ &&
+                                     imported_aliases_owned_==0 &&
+                                     coh_ctx && coh_ctx->is_sole_owner && coh_ctx->is_sole_owner(coh_ctx->cookie,m.memory));
+            bool candidate=false;
+            if(!healthy) {
+                if(exp_mode>=2u)native_adreno_impw_coh_audit[12]=native_adreno_impw_coh_audit[12]+1;
+            } else if(is_scanout) {
+                native_adreno_impw_coh_audit[4]=native_adreno_impw_coh_audit[4]+1;
+                if(exp_mode>=2u)native_adreno_impw_coh_audit[12]=native_adreno_impw_coh_audit[12]+1;
+            } else if(!single_owner) {
+                native_adreno_impw_coh_audit[5]=native_adreno_impw_coh_audit[5]+1;
+                if(exp_mode>=2u)native_adreno_impw_coh_audit[12]=native_adreno_impw_coh_audit[12]+1;
+            } else if(!range_covered) {
+                native_adreno_impw_coh_audit[6]=native_adreno_impw_coh_audit[6]+1;
+                if(exp_mode>=2u)native_adreno_impw_coh_audit[12]=native_adreno_impw_coh_audit[12]+1;
+            } else {
+                candidate=true;
+                native_adreno_impw_coh_audit[2]=native_adreno_impw_coh_audit[2]+1;
+                native_adreno_impw_coh_audit[3]=native_adreno_impw_coh_audit[3]+((sub_bytes+1023)>>10);
+                if(exp_mode==1u && native_adreno_line_audit) {
+                    uint64_t sample_pa=0;
+                    if(firstPhysicalPageAtOffset(m.memory,min_lo,&sample_pa) && kernelDram(sample_pa)) {
+                        uint32_t dirty=0,stale=0;
+                        const size_t probe_bytes=sub_bytes<4096?sub_bytes:4096;
+                        native_adreno_impw_coh_audit[13]=native_adreno_impw_coh_audit[13]+1;
+                        if(native_adreno_line_audit(sample_pa,probe_bytes,&dirty,&stale)==0 && dirty>0) {
+                            native_adreno_impw_coh_audit[14]=native_adreno_impw_coh_audit[14]+dirty;
+                            tripImportCoherentExp(1u<<3);
+                        }
+                    }
+                }
+            }
+            if(candidate && exp_mode>=2u && !native_adreno_import_coherent_exp_tripped) {
+                native_adreno_impw_coh_audit[8]=native_adreno_impw_coh_audit[8]+1;
+                native_adreno_impw_coh_audit[9]=native_adreno_impw_coh_audit[9]+((sub_bytes+1023)>>10);
+                native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
+                continue;
+            }
+        }
         if(m.memory->publishForDevice((size_t)min_lo,sub_bytes,gpu_writes,distrust_write_combined_,NativeAdrenoPhaseSubmit))
             return fail(ArmSmmu4KIoError);
         noteKind(m.kind,sub_bytes);
         if(cpu_tag==0) {
-            m.last_cleaned_cpu_tag=0;m.cleaned_lo_page=0;m.cleaned_hi_page=0;
-        } else if(cpu_tag!=m.last_cleaned_cpu_tag) {
-            m.last_cleaned_cpu_tag=cpu_tag;m.cleaned_lo_page=lo_p;m.cleaned_hi_page=hi_p;
+            m.last_cleaned_cpu_tag=0;m.cleaned_lo_page=0;m.cleaned_hi_page=0;m.cleaned_suspend_epoch=0;
+        } else if(cpu_tag!=m.last_cleaned_cpu_tag || m.cleaned_suspend_epoch!=cur_suspend_epoch) {
+            m.last_cleaned_cpu_tag=cpu_tag;m.cleaned_lo_page=lo_p;m.cleaned_hi_page=hi_p;m.cleaned_suspend_epoch=cur_suspend_epoch;
         } else if(lo_p<=m.cleaned_hi_page && hi_p>=m.cleaned_lo_page) {
             if(lo_p<m.cleaned_lo_page)m.cleaned_lo_page=lo_p;
             if(hi_p>m.cleaned_hi_page)m.cleaned_hi_page=hi_p;
