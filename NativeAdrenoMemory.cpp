@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoMemory.h"
+#ifndef KERNEL
+#include "NativeAdrenoSpanBatch.h"
+#endif
 #include "NativeAdrenoPool.h"
 /* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
 extern "C" {volatile uint32_t native_adreno_trace_stage;}
@@ -557,17 +560,22 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes,unsi
     if(!mapping_)return maintainImported(offset,bytes,NativeAdrenoInvalidate);   /* system memory */
     return NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(mapping_)+offset,bytes,NativeAdrenoInvalidate);
 }
-/* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one); maintain each span's part of
- * [offset, offset+bytes) by physical address. */
+#ifndef KERNEL
+/* Host-test fallback only: kernel builds (-DKERNEL) leave NativeAdrenoMaintainPhysicalSpans
+ * undefined here so the linker binds directly to NativeAdrenoCpu.cpp's batched implementation. */
+IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t span_count,
+    size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+{
+    return NativeAdrenoWalkPhysicalSpanChunks(spans,span_count,offset,bytes,op,
+        [op](uint64_t physical,size_t chunk) -> IOReturn {
+            return NativeAdrenoMaintainPhysicalPages(physical,chunk,op);
+        });
+}
+#endif
+/* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one); maintain [offset, offset+bytes)
+ * across spans in 64-page preemption/DSB batches by physical address. */
 IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
 {
-    for(size_t i=0;i<span_count_;++i) {
-        const NativeAdrenoPhysicalSpan &span=spans_[i];
-        const size_t begin=offset>span.offset?offset:span.offset;
-        const size_t end=offset+bytes<span.offset+span.bytes?offset+bytes:span.offset+span.bytes;
-        if(begin>=end)continue;
-        const IOReturn status=NativeAdrenoMaintainPhysicalPages(span.physical+(begin-span.offset),end-begin,op);
-        if(status)return status;
-    }
-    return kIOReturnSuccess;
+    if(!span_count_)return kIOReturnSuccess;
+    return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op);
 }

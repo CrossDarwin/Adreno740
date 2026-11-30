@@ -1069,7 +1069,17 @@ int main()
         CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m7prime, sizeof(m7prime), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
         CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
         fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
-        native_adreno_impw_seed_skip = 1;
+
+        /* 12.10: Default (unset boot-arg, ~0u) resolves conservatively to mode=1 (skips READ, still cleans WRITE). */
+        native_adreno_impw_seed_skip = ~0u;
+        auto m10w = makeSeedMan(13, boS1, 0, 16, NativeAdrenoAccessFlagWrite, tag2);
+        prevCleanCalls = native_adreno_maint_kind[NativeAdrenoKindImportWritten][0];
+        compKibBefore = native_adreno_obs3_stats[0][17];
+        CHECK(p12.client.dispatch(NativeAdrenoMethodSubmitManifest, &m10w, sizeof(m10w), &rep, sizeof(rep), &ringclock) == kIOReturnSuccess);
+        CHECK(native_adreno_impw_seed_skip == 1);
+        CHECK(native_adreno_maint_kind[NativeAdrenoKindImportWritten][0] == prevCleanCalls + 1);
+        fencemem[1] = rep.fence; CHECK(p12.execbuf.retireCompleted() == kIOReturnSuccess);
+        CHECK(native_adreno_obs3_stats[0][17] == compKibBefore + 64);
 
         /* ===== Test 13: M4.8 3D-4 SurfaceGenTable + NativeAdrenoMethodGetSurfaceGen (20) ===== */
         auto queryGen = [&](uint64_t handle) {

@@ -3,6 +3,7 @@
  * Production CPU/cache assembly is separately cross-built, never run here. */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoMemory.h"
+#include "NativeAdrenoSpanBatch.h"
 #include <cstdio>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
@@ -139,6 +140,89 @@ static unsigned arguments()
         CHECK(memory.acquireDeviceWrites(range.first,range.second)==kIOReturnBadArgument);controls+=2;
     }
     CHECK(fixture.cache_calls==1);CHECK(memory.release()==kIOReturnSuccess);
+    /* Batched span maintenance argument validation and partial-window clipping across fragmented 4 KiB spans. */
+    const NativeAdrenoPhysicalSpan frag[4]={
+        {0,     0x100000, 4096},
+        {4096,  0x200000, 4096},
+        {8192,  0x300000, 8192},
+        {16384, 0x400000, 4096},
+    };
+    CHECK(NativeAdrenoMaintainPhysicalSpans(nullptr,4,0,4096,NativeAdrenoClean)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoMaintainPhysicalSpans(frag,0,0,4096,NativeAdrenoClean)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoMaintainPhysicalSpans(frag,4,0,0,NativeAdrenoClean)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoMaintainPhysicalSpans(frag,4,1,4096,NativeAdrenoClean)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoMaintainPhysicalSpans(frag,4,SIZE_MAX-4095,8192,NativeAdrenoClean)==kIOReturnBadArgument);
+    fixture.physical_calls=0;fixture.physical_bytes=0;
+    CHECK(NativeAdrenoMaintainPhysicalSpans(frag,4,4096,8192,NativeAdrenoCleanInvalidate)==kIOReturnSuccess);
+    CHECK(fixture.physical_calls==2 && fixture.physical_bytes==8192);
+    /* Hole / uncovered range in host fallback must be refused, not silently succeed. */
+    const NativeAdrenoPhysicalSpan gapped[2]={{0,0x100000,4096},{8192,0x200000,4096}};
+    CHECK(NativeAdrenoMaintainPhysicalSpans(gapped,2,0,12288,NativeAdrenoClean)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoMaintainPhysicalSpans(gapped,2,4096,4096,NativeAdrenoClean)==kIOReturnBadArgument);
+    /* Direct test of production 64-page cross-span batching engine (NativeAdrenoSpanBatch.h). */
+    {
+        struct MockBatchHooks {
+            unsigned begins=0,ends=0,cur_run=0,max_run=0;
+            uint64_t fail_page=0,device_page=0;
+            std::vector<uint64_t> pages;
+            IOReturn beginBatch(size_t *line) {++begins;cur_run=0;*line=64;return kIOReturnSuccess;}
+            IOReturn maintainPage(uint64_t page,NativeAdrenoCacheOperation,size_t line) {
+                CHECK(line==64);
+                ++cur_run;if(cur_run>max_run)max_run=cur_run;
+                if(page==fail_page)return kIOReturnUnsupported;
+                if(page!=device_page)pages.push_back(page);
+                return kIOReturnSuccess;
+            }
+            void endBatch() {++ends;}
+        };
+        /* 130 fragmented 4 KiB spans -> exact 3 batches (64 + 64 + 2), never 130 batches. */
+        std::vector<NativeAdrenoPhysicalSpan> many(130);
+        for(size_t i=0;i<130;++i)many[i]={i*4096ULL,0x80000000ULL+i*8192ULL,4096ULL};
+        MockBatchHooks h{};
+        h.device_page=many[5].physical; /* simulate non-kernel device page skipped cleanly */
+        size_t done=0;
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(many.data(),many.size(),0,130*4096,NativeAdrenoCleanInvalidate,h,&done)==kIOReturnSuccess);
+        CHECK(done==130*4096 && h.begins==3 && h.ends==3 && h.max_run==64 && h.pages.size()==129);
+        /* Exact 64-page boundary -> 1 batch; 65-page boundary -> 2 batches. */
+        MockBatchHooks h64{},h65{};
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(many.data(),many.size(),0,64*4096,NativeAdrenoClean,h64,&done)==kIOReturnSuccess);
+        CHECK(done==64*4096 && h64.begins==1 && h64.ends==1 && h64.max_run==64);
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(many.data(),many.size(),0,65*4096,NativeAdrenoClean,h65,&done)==kIOReturnSuccess);
+        CHECK(done==65*4096 && h65.begins==2 && h65.ends==2 && h65.max_run==64);
+        /* Mid-batch phystokv failure -> returns error with balanced beginBatch == endBatch. */
+        MockBatchHooks hfail{};
+        hfail.fail_page=many[70].physical;
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(many.data(),many.size(),0,130*4096,NativeAdrenoClean,hfail,&done)==kIOReturnUnsupported);
+        CHECK(hfail.begins==2 && hfail.ends==2 && done==70*4096);
+        /* Hole & non-matching spans -> kIOReturnBadArgument with balanced batches. */
+        MockBatchHooks hgap{},hmiss{};
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(gapped,2,0,12288,NativeAdrenoClean,hgap,&done)==kIOReturnBadArgument);
+        CHECK(hgap.begins==1 && hgap.ends==1 && done==4096);
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(gapped,2,4096,4096,NativeAdrenoClean,hmiss,&done)==kIOReturnBadArgument);
+        CHECK(hmiss.begins==0 && hmiss.ends==0 && done==0);
+        /* Overlapping spans whose byte sum equals request (8192) while leaving [4096,8192) uncovered -> MUST fail in both paths. */
+        const NativeAdrenoPhysicalSpan overlap_hole[2]={{0,0x100000,4096},{0,0x200000,4096}};
+        MockBatchHooks hov{};
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(overlap_hole,2,0,8192,NativeAdrenoClean,hov,&done)==kIOReturnBadArgument);
+        CHECK(hov.begins==hov.ends);
+        CHECK(NativeAdrenoMaintainPhysicalSpans(overlap_hole,2,0,8192,NativeAdrenoClean)==kIOReturnBadArgument);
+        /* Out-of-order spans -> MUST fail in both paths. */
+        const NativeAdrenoPhysicalSpan ooo[2]={{4096,0x200000,4096},{0,0x100000,4096}};
+        MockBatchHooks hooo{};
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(ooo,2,0,8192,NativeAdrenoClean,hooo,&done)==kIOReturnBadArgument);
+        CHECK(hooo.begins==hooo.ends);
+        CHECK(NativeAdrenoMaintainPhysicalSpans(ooo,2,0,8192,NativeAdrenoClean)==kIOReturnBadArgument);
+        /* Large trailing span table (5000 trailing spans after range_end): stops immediately at range_end without scanning tail. */
+        std::vector<NativeAdrenoPhysicalSpan> tail(5002);
+        tail[0]={0,0x100000,4096};
+        tail[1]={4096,0x200000,4096};
+        for(size_t i=2;i<tail.size();++i)tail[i]={0,0,0}; /* invalid tail spans prove tail is never touched after range_end */
+        MockBatchHooks htail{};
+        CHECK(NativeAdrenoRunPhysicalSpanBatches(tail.data(),tail.size(),0,8192,NativeAdrenoClean,htail,&done)==kIOReturnSuccess);
+        CHECK(done==8192 && htail.begins==1 && htail.ends==1 && htail.pages.size()==2);
+        CHECK(NativeAdrenoMaintainPhysicalSpans(tail.data(),tail.size(),0,8192,NativeAdrenoClean)==kIOReturnSuccess);
+    }
+    controls+=20;
     return controls;
 }
 int main()
