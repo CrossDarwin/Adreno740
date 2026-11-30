@@ -334,31 +334,16 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     uint64_t handle=0;
     /* Memory the owner maps read-only could only be pinned for reading: the GPU gets the read half of what was asked. */
     const unsigned permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;
-    /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
-     * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
-     * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
-    /* Only memory the GPU never writes is mapped coherent by default: sysmem passes written through write-back inner-shareable mappings
-     * stopped the GPU inside its end-of-pass cache clean, while non-coherent mappings never did.
-     * N3-import: gpu-import-coherent-exp=3 opt-in guarded experiment maps dedicated, non-scanout, single-owner rw imports coherent,
-     * with hard-fail-safe fallback on any hang/recovery, SMMU fault, scanout collision, or cross-VM aliasing. */
-    bool exp_coherent=false;
-    bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
-    if(entry->memory.imported() && (permissions&2u) && NativeAdrenoVm::importCoherentExpMode()==3u) {
-        const bool eligible=!native_adreno_import_coherent_exp_tripped && native_adreno_io_coherent && ownedCoherent() &&
-                            !entry->memory.ownerUncached() &&
-                            !submit_->isScanoutSurface(&entry->memory) &&
-                            submit_->wouldBeSingleOwnerImport(&entry->memory) &&
-                            vm_->isExclusiveImport(&entry->memory,permissions,1u,3u);
-        if(eligible) {
-            coherent=true;
-            exp_coherent=true;
-            native_adreno_impw_coh_audit[10]=native_adreno_impw_coh_audit[10]+1;
-        } else {
-            native_adreno_impw_coh_audit[11]=native_adreno_impw_coh_audit[11]+1;
-        }
-    }
-    const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
-        coherent?1u:request->writeback,coherent?3u:request->shareability,&handle,exp_coherent);
+    const bool imported=entry->memory.imported();
+    const bool writableImport=imported && (permissions&2u);
+    const bool coherent=(imported && native_adreno_io_coherent && !writableImport) || (!imported && ownedCoherent());
+    // Cross-VM imports and scanout can acquire the backing after this map. Until those transitions
+    // can drain every GPU reader and change the PTE class together, decline experimental WB-IS.
+    const bool refuseWB=writableImport && NativeAdrenoVm::requestedImportCoherentExpMode()==3u;
+    if(refuseWB)__atomic_fetch_add(&native_adreno_impw_coh_audit[11],UINT64_C(1),__ATOMIC_RELAXED);
+    const unsigned writeback=refuseWB?0u:(coherent?1u:request->writeback);
+    const unsigned shareability=refuseWB?2u:(coherent?3u:request->shareability);
+    const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,writeback,shareability,&handle);
     if(status)return status;
     if(entry->memory.imported())submit_->trackImportedSurfaceMap(&entry->memory);
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;

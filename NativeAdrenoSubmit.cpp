@@ -644,7 +644,8 @@ bool NativeAdrenoSubmit::surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,
 {
     if(!info)return false;
     *info={};
-    if(first_pa || mid_pa || last_pa)recordScanoutSurface(first_pa,mid_pa,last_pa);
+    if((first_pa || mid_pa || last_pa) && NativeAdrenoVm::importCoherentExpMode())
+        recordScanoutSurface(first_pa,mid_pa,last_pa);
     if(!fenceProgress(&info->global_submitted,&info->global_retired,info->ring_done))return false;
     publishDisplayProgress(info->ring_done,info->global_retired);
     info->recovery_epoch=recovery_epoch_;
@@ -1491,9 +1492,6 @@ void NativeAdrenoSubmit::markPreemptDead(uint32_t reason) {
 void NativeAdrenoSubmit::recordScanoutSurface(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa)
 {
     if(!first_pa && !mid_pa && !last_pa)return;
-    /* If mode-3 experimental WB-IS mappings exist and DPU presents a surface, conservatively trip
-     * scanout-conflict fail-safe so no experimental WB-IS mapping can ever back a DPU scanout buffer. */
-    if(native_adreno_impw_coh_audit[10]>0)NativeAdrenoVm::tripImportCoherentExp(1u<<5);
     uint32_t free_idx=ScanoutSurfaceSlots,oldest_idx=0,oldest_lru=UINT32_MAX;
     for(uint32_t i=0;i<ScanoutSurfaceSlots;++i) {
         ScanoutSurfaceEntry &e=scanout_surfaces_[i];
@@ -1542,10 +1540,7 @@ bool NativeAdrenoSubmit::isSoleOwnerImportCb(void *cookie,const NativeAdrenoMemo
 
 void NativeAdrenoSubmit::trackImportedSurfaceMap(const NativeAdrenoMemory *memory)
 {
-    bool shared=false;
-    global_imports_.trackMap(memory,&shared);
-    if((shared || global_imports_.hasPartialAlias()) && native_adreno_impw_coh_audit[10]>0)
-        NativeAdrenoVm::tripImportCoherentExp(1u<<4);
+    global_imports_.trackMap(memory);
 }
 
 void NativeAdrenoSubmit::resetSurfaceGenTable()

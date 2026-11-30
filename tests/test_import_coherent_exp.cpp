@@ -7,9 +7,7 @@
  *   - Guarded experiment mode (2): submit-clean skip only for verified single-owner non-scanout
  *     rw intermediates with unchanged cpu_tag & suspend_epoch; WorkComplete & [walk] intact;
  *     sleep/wake invalidation & hang/fault hard-fail-safe.
- *   - Guarded WB-IS PTE mode (3): dedicated non-scanout single-owner rw map only; scanout &
- *     shared imports refused; cross-VM alias/scanout collision trips fail-safe and re-enlists
- *     existing mappings into full maintenance via sync(). */
+ *   - Mode 3 refuses writable WB-IS mappings, including explicit WB-IS requests. */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoSubmitDiagnostic.h"
@@ -191,12 +189,12 @@ struct Harness {
         return r;
     }
 
-    uint64_t importAndMap(size_t bytes, unsigned perms = 3u) {
+    uint64_t importAndMap(size_t bytes, unsigned perms = 3u, unsigned wb = 0u) {
         NativeAdrenoAbiBoImport ireq = {next_va, bytes};
         next_va += (bytes + 0xFFFF) & ~uint64_t(0xFFFF);
         NativeAdrenoAbiBoAllocReply irep{};
         CHECK(client.importBo(&ireq, current_task(), &irep) == kIOReturnSuccess);
-        NativeAdrenoAbiBoMap mreq = {irep.handle, allocIova(bytes), perms, 0u, 2u, 0u};
+        NativeAdrenoAbiBoMap mreq = {irep.handle, allocIova(bytes), perms, wb, wb ? 3u : 2u, 0u};
         NativeAdrenoAbiBoMapReply mrep{};
         CHECK(client.mapBo(&mreq, &mrep) == kIOReturnSuccess);
         return irep.handle;
@@ -207,7 +205,7 @@ struct Harness {
         CHECK(client.freeBo(&freq) == kIOReturnSuccess);
     }
 
-    void submitWrite(uint64_t handle, uint32_t pages, uint64_t cpu_tag, bool complete_manifest = true) {
+    void submitWrite(uint64_t handle, uint32_t pages, uint64_t cpu_tag, bool complete_manifest = true, bool writes = true) {
         NativeAdrenoAbiSubmitManifest req{};
         req.base.queue = 0;
         req.base.buffer_count = 1;
@@ -220,7 +218,7 @@ struct Harness {
         req.accesses[0].handle = handle;
         req.accesses[0].offset_pages = 0;
         req.accesses[0].pages_and_flags = (pages & NativeAdrenoAccessPageCountMask) |
-                                          NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite;
+                                          NativeAdrenoAccessFlagRead | (writes ? uint32_t(NativeAdrenoAccessFlagWrite) : 0u);
         req.accesses[0].cpu_tag = cpu_tag;
         NativeAdrenoAbiSubmitReply rep{};
         CHECK(client.submitManifest(&req, &rep, &ringclock) == kIOReturnSuccess);
@@ -281,6 +279,14 @@ int main()
         CHECK(native_adreno_impw_coh_audit[2] == 0);
         CHECK(native_adreno_impw_coh_audit[8] == 0);
         CHECK(native_adreno_impw_coh_audit[10] == 0);
+        // Mode 0 retains the baseline read seed across suspend.
+        const auto cleans = gPhysCleanCalls;
+        h.submit.noteSuspend();
+        h.submitWrite(bo, 2, 100, true, false);
+        CHECK(gPhysCleanCalls == cleans);
+        CHECK(native_adreno_impw_coh_audit[15] == 0);
+        NativeAdrenoVm::tripImportCoherentExp(1u << 0);
+        CHECK(!NativeAdrenoVm::importCoherentExpTripped());
         h.freeImport(bo);
         h.teardown();
     }
@@ -401,40 +407,43 @@ int main()
         h.teardown();
     }
 
-    /* 4. Mode 3 (Guarded WB-IS PTE): dedicated single-owner non-scanout rw import granted WB-IS;
-     *    scanout >=16M refused; cross-VM sharing trips fail-safe & sync() re-enlists existing mapping! */
+    // Mode 3 cannot install writable WB-IS even when the client explicitly requests it.
     {
         resetGlobals(3);
         Harness h;
         h.init();
-        const uint64_t bo = h.importAndMap(8192);
-        CHECK(native_adreno_impw_coh_audit[10] == 1); /* exp_wb_maps == 1 */
-        CHECK(native_adreno_coherent_skips[0] >= 1);
-
-        /* Oversized (>= 16 MiB) scanout-class import refused! */
-        const uint64_t big = h.importAndMap(16u << 20);
-        CHECK(native_adreno_impw_coh_audit[10] == 1);
-        CHECK(native_adreno_impw_coh_audit[11] == 1); /* exp_wb_map_refused */
-        h.freeImport(big);
-
-        /* Cross-VM sharing of bo's pages trips bit4 fail-safe, and next submit sync() re-enlists bo! */
-        h.submit.trackImportedSurfaceMap(h.client.memoryOf(bo));
-        CHECK((native_adreno_import_coherent_exp_tripped & (1u << 4)) != 0);
-        gPhysCleanCalls = 0;
+        const uint64_t skips = native_adreno_coherent_skips[0];
+        const uint64_t bo = h.importAndMap(8192, 3u, 1u);
+        CHECK(native_adreno_impw_coh_audit[10] == 0);
+        CHECK(native_adreno_impw_coh_audit[11] == 1);
+        CHECK(native_adreno_coherent_skips[0] == skips);
+        native_adreno_impw_seed_skip = 2;  // Legacy write skips cannot bypass the experimental latch.
+        NativeAdrenoVm::tripImportCoherentExp(1u << 1);
+        NativeAdrenoVm::tripImportCoherentExp(1u << 2);
+        CHECK(native_adreno_import_coherent_exp_tripped == 6u);
+        CHECK(native_adreno_impw_coh_audit[1] == 6u);
         h.submitWrite(bo, 2, 700);
-        CHECK(gPhysCleanCalls > 0); /* re-enlisted -> maintained safely despite WB-IS PTE! */
-        h.submit.trackImportedSurfaceUnmap(h.client.memoryOf(bo));
-
-        /* After trip, new dedicated imports are refused WB-IS! */
-        const uint64_t bo2 = h.importAndMap(8192);
-        CHECK(native_adreno_impw_coh_audit[10] == 1);
-        CHECK(native_adreno_impw_coh_audit[11] == 2);
-
-        h.freeImport(bo2);
+        const auto cleans = gPhysCleanCalls;
+        h.submitWrite(bo, 2, 700);
+        CHECK(gPhysCleanCalls > cleans);
+        CHECK(native_adreno_impw_coh_audit[8] == 0);
         h.freeImport(bo);
         h.teardown();
     }
-
-    std::printf("PASS: test_import_coherent_exp (mode 0 default-off, mode 1 shadow-audit + dirty trip, mode 2 guarded skip + sleep/wake + fail-safe + [walk] intact, mode 3 guarded WB-IS + scanout/shared refuse + re-enlist)\n");
+    // gpu-maint-all overrides guarded skips while still refusing the requested writable WB mapping.
+    {
+        resetGlobals(3);
+        native_adreno_maint_all = 1;
+        Harness h;
+        h.init();
+        const auto skips = native_adreno_coherent_skips[0];
+        const uint64_t bo = h.importAndMap(8192, 3u, 1u);
+        CHECK(!NativeAdrenoVm::importCoherentExpMode());
+        CHECK(native_adreno_impw_coh_audit[11] == 1);
+        CHECK(native_adreno_coherent_skips[0] == skips);
+        h.freeImport(bo);
+        h.teardown();
+    }
+    std::puts("PASS: test_import_coherent_exp (baseline, audit, guarded skip, WB-IS refusal)");
     return 0;
 }

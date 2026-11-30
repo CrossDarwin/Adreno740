@@ -76,11 +76,11 @@ extern "C" volatile uint32_t native_adreno_impw_seed_skip;
  *   1 = shadow-audit only (no mapping change, no skipped cleans; counts eligible single-owner non-scanout rw imports)
  *   2 = guarded submit-clean skip (non-coherent PTEs preserved; skips redundant WorkSubmit clean on verified
  *       single-owner non-scanout rw imports with unchanged cpu_tag & suspend_epoch; WorkComplete & [walk] intact)
- *   3 = guarded WB-IS PTE experiment for dedicated non-scanout single-owner rw imports (hard-fail-safe on
- *       hang/recovery, SMMU fault, preempt dead, dirty audit, cross-VM alias, or scanout collision). */
+ *   3 = requested WB-IS experiment; until cross-VM and display ownership can be revoked,
+ *       keep writable imports non-coherent and retain the guarded mode-2 maintenance policy. */
 extern "C" volatile uint32_t native_adreno_import_coherent_exp;
 /* Sticky hard-fail-safe trip bitmask (0 = healthy; bit0=hang/recover, bit1=smmu_fault, bit2=preempt_dead,
- * bit3=dirty_audit, bit4=alias_shared, bit5=scanout_conflict). */
+ * bit3=dirty_audit). */
 extern "C" volatile uint32_t native_adreno_import_coherent_exp_tripped;
 /* Shadow-audit & experiment telemetry:
  *   [0] mode, [1] tripped_mask, [2] shadow_candidates, [3] shadow_candidate_kib,
@@ -145,7 +145,6 @@ class NativeAdrenoVm final {
         uint32_t cleaned_lo_page=0,cleaned_hi_page=0; /* half-open 4 KiB page range [lo, hi) cleaned for tag */
         uint32_t cleaned_suspend_epoch=0; /* N3-import: suspend epoch at last clean (sleep/wake safety) */
         uint32_t gpu_write_jobs=0; /* M4.8 R1-2: submitted GPU-write jobs not yet retired via acquireImported* */
-        bool exp_coherent=false;   /* N3-import: mapped WB-IS via gpu-import-coherent-exp=3 (re-enlisted if tripped) */
     };
     /* What the passes owe a mapping in the current mode: cleaning before a submission, invalidating after a completion, a look at
      * its pages' write-combined attribute; and how the counters took it (coherent at a submission, and at a completion). */
@@ -242,11 +241,12 @@ public:
     IOReturn detach();
     IOReturn findAddress(unsigned upper,size_t bytes,uint64_t alignment,uint64_t *iova) const;
     IOReturn map(NativeAdrenoMemory *,unsigned upper,uint64_t iova,
-        unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle,
-        bool exp_coherent=false);
+        unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle);
     /* N3-import: check whether an imported BO has no conflicting alias class in this VM. */
     bool isExclusiveImport(const NativeAdrenoMemory *memory,unsigned permissions,unsigned writeback,unsigned shareability) const;
+    static uint32_t requestedImportCoherentExpMode();
     static uint32_t importCoherentExpMode();
+    static bool importCoherentExpTripped();
     static void tripImportCoherentExp(uint32_t reason_bit);
     IOReturn unmap(uint64_t handle);
     IOReturn holdJob(uint64_t handle);
