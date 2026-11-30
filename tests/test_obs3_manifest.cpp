@@ -1242,6 +1242,54 @@ int main()
             NativeAdrenoUserClient::setStatusPageEnabled(false);
         }
 
+        /* 15.4 Fast O(1) phys_index_ cross-class alias preflight (single-owner, multi-owner, and kSlotUnknown fallback). */
+        {
+            const uint64_t physA = 0x73000000ULL, physB = 0x73004000ULL;
+            uint64_t nextVa = 0x39000000ULL;
+            uint64_t nextIova = 0x9a0000ULL;
+            auto doImpMap = [&](uint64_t pa, uint32_t wb, uint64_t *outHandle) -> IOReturn {
+                fixture.next_physical = pa;
+                NativeAdrenoAbiBoImport imp{nextVa, 4096};
+                nextVa += 0x10000ULL;
+                NativeAdrenoAbiBoAllocReply bo{};
+                IOReturn rc = p12.client.importBo(&imp, current_task(), &bo);
+                if (rc != kIOReturnSuccess) return rc;
+                NativeAdrenoAbiBoMap map{bo.handle, nextIova, 3 /* read|write */, wb, 2 /* outer */, 0};
+                nextIova += 0x2000ULL;
+                NativeAdrenoAbiBoMapReply mapped{};
+                rc = p12.client.mapBo(&map, &mapped);
+                if (rc != kIOReturnSuccess) {
+                    NativeAdrenoAbiBoFree fr{bo.handle};
+                    CHECK(p12.client.freeBo(&fr) == kIOReturnSuccess);
+                    return rc;
+                }
+                if (outHandle) *outHandle = bo.handle;
+                return kIOReturnSuccess;
+            };
+            uint64_t hNcA = 0, hWbB = 0, hNcA2 = 0, hBad = 0;
+            /* Map physA as NC (writeback=0) and disjoint physB as WB (writeback=1) so VM has mixed import classes. */
+            CHECK(doImpMap(physA, 0, &hNcA) == kIOReturnSuccess);
+            CHECK(doImpMap(physB, 1, &hWbB) == kIOReturnSuccess);
+            /* Single-owner cross-class overlap (WB on physA) MUST be rejected via O(1) phys_index_. */
+            CHECK(doImpMap(physA, 1, &hBad) == kIOReturnBadArgument);
+            /* Same-class overlap (second NC on physA) MUST succeed (cnt becomes 2). */
+            CHECK(doImpMap(physA, 0, &hNcA2) == kIOReturnSuccess);
+            /* Multi-owner cross-class overlap (WB on physA) MUST still be rejected. */
+            CHECK(doImpMap(physA, 1, &hBad) == kIOReturnBadArgument);
+            /* Unmap first owner hNcA -> phys_index_ entry keeps cnt=1 with owner=kSlotUnknown; exact fallback MUST still reject WB on physA. */
+            NativeAdrenoAbiBoFree frA{hNcA};
+            CHECK(p12.client.freeBo(&frA) == kIOReturnSuccess);
+            CHECK(doImpMap(physA, 1, &hBad) == kIOReturnBadArgument);
+            /* Same-class overlap when owner=kSlotUnknown MUST still succeed via exact fallback! */
+            uint64_t hNcA3 = 0;
+            CHECK(doImpMap(physA, 0, &hNcA3) == kIOReturnSuccess);
+            /* Clean up remaining mappings. */
+            for (uint64_t h : {hNcA3, hNcA2, hWbB}) {
+                NativeAdrenoAbiBoFree fr{h};
+                CHECK(p12.client.freeBo(&fr) == kIOReturnSuccess);
+            }
+        }
+
         NativeAdrenoAbiQueue cq12{q12.queue};
         CHECK(p12.client.closeQueue(&cq12) == kIOReturnSuccess);
         for (uint64_t h : {ib12.handle, boS1}) {

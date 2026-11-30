@@ -302,31 +302,66 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
     }
     if(a->config.output_bits<32 || a->config.output_bits>48)return kIOReturnBadArgument;
     uint64_t offset=0,limit=UINT64_C(1)<<a->config.output_bits;
+    uint64_t new_phys_min=UINT64_MAX,new_phys_max=0;
     for(size_t j=0;j<memory->spanCount();++j) {
         const auto &span=memory->spans()[j];
         if(span.offset!=offset || !span.physical || !span.bytes || ((span.physical|span.bytes)&4095) ||
             span.bytes>memory->bytes()-offset || span.physical>=limit || span.bytes>limit-span.physical)
             return kIOReturnBadArgument;
         for(const auto &r:regions_)if(r.arena && r.tables->overlaps(span.physical,span.bytes))return kIOReturnBadArgument;
+        if(span.physical<new_phys_min)new_phys_min=span.physical;
+        const uint64_t span_end=span.physical+span.bytes;
+        if(span_end>new_phys_max)new_phys_max=span_end;
         offset+=span.bytes;
     }
     if(offset!=memory->bytes())return kIOReturnBadArgument;
     /* exclusive (exclusivePages): no mapped range can alias these pages in conflict, so the pass over every other class's ranges is
      * not needed. i568: this pass and the table transaction's walked every one of about 50000 ranges on each map, 0.6 ms of its 0.66. */
     if(exclusive)return kIOReturnSuccess;
-    /* Only another cache/shareability/privilege class can conflict. The new spans are indexed by physical address in the scratch (the
-     * caller grew it to them) and every mapped span of another class is looked up in O(log n). Pages of this driver's own buffers are
-     * all in its ownership map: an import none of whose pages is there can only alias another import. */
+    /* Only another cache/shareability/privilege class can conflict. Pages of this driver's own buffers are all in its ownership map:
+     * an import none of whose pages is there can only alias another import. When the live import PFN hash table (phys_index_) is healthy,
+     * check each 4 KiB page in O(1) instead of sorting and scanning every other-class mapping. */
     const unsigned mine=aliasClass(permissions,writeback,shareability);
     if(spanCount()==class_spans_[mine&15])return kIOReturnSuccess;
-    if(!alias_scratch_ || memory->spanCount()>capacity_)return kIOReturnNoResources;
     const bool importsOnly=memory->imported() && !NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
-    for(size_t i=0;i<memory->spanCount();++i)alias_scratch_[i]=(uint32_t)i;
-    NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> index(memory->spans(),alias_scratch_,memory->spanCount());
+    if(importsOnly && !alias_degraded_) {
+        bool need_exact=false;
+        for(size_t j=0;j<memory->spanCount() && !need_exact;++j) {
+            const uint64_t base=memory->spans()[j].physical;
+            const uint64_t end=base+memory->spans()[j].bytes;
+            for(uint64_t pa=base;pa<end;pa+=4096) {
+                uint32_t owner=NativeAdrenoPhysPageIndex::kSlotUnknown,cnt=0;
+                if(!phys_index_.lookup(pa>>12,&owner,&cnt))continue;
+                if(owner<high_ && mappings_[owner].memory && mappings_[owner].mapped_spans &&
+                   mappings_[owner].memory->imported()) {
+                    if(aliasClass(mappings_[owner].permissions,mappings_[owner].writeback,mappings_[owner].shareability)!=mine)
+                        return kIOReturnBadArgument;
+                    if(cnt==1u)continue;
+                }
+                need_exact=true;
+                break;
+            }
+        }
+        if(!need_exact)return kIOReturnSuccess;
+    }
+    size_t first_candidate=high_;
     for(size_t k=0;k<high_;++k) {
         const Mapping &m=mappings_[k];
         if(!m.memory || !m.mapped_spans || aliasClass(m.permissions,m.writeback,m.shareability)==mine)continue;
         if(importsOnly && !m.memory->imported())continue;
+        if(m.phys_max<=new_phys_min || new_phys_max<=m.phys_min)continue;
+        first_candidate=k;
+        break;
+    }
+    if(first_candidate==high_)return kIOReturnSuccess;
+    if(!alias_scratch_ || memory->spanCount()>capacity_)return kIOReturnNoResources;
+    for(size_t i=0;i<memory->spanCount();++i)alias_scratch_[i]=(uint32_t)i;
+    NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> index(memory->spans(),alias_scratch_,memory->spanCount());
+    for(size_t k=first_candidate;k<high_;++k) {
+        const Mapping &m=mappings_[k];
+        if(!m.memory || !m.mapped_spans || aliasClass(m.permissions,m.writeback,m.shareability)==mine)continue;
+        if(importsOnly && !m.memory->imported())continue;
+        if(m.phys_max<=new_phys_min || new_phys_max<=m.phys_min)continue;
         for(size_t j=0;j<m.memory->spanCount();++j)
             if(index.overlaps(m.memory->spans()[j].physical,m.memory->spans()[j].bytes))return kIOReturnBadArgument;
     }

@@ -77,6 +77,20 @@ public:
     size_t count() const { return count_; }
     size_t capacity() const { return size_; }
 
+    bool lookup(uint64_t pfn4, uint32_t *out_owner_slot, uint32_t *out_count) const {
+        if (!cells_ || !pfn4 || pfn4 > kPfnMask) return false;
+        const size_t mask = size_ - 1;
+        for (size_t i = home(pfn4), n = 0; n < size_; i = (i + 1) & mask, ++n) {
+            const uint64_t cell = cells_[i];
+            if (!cell) return false;
+            if (pfnOf(cell) != pfn4) continue;
+            if (out_owner_slot) *out_owner_slot = slotOf(cell);
+            if (out_count) *out_count = countOf(cell);
+            return true;
+        }
+        return false;
+    }
+
     void release() {
         if (cells_) IODeleteData(cells_, uint64_t, size_);
         cells_ = nullptr;
